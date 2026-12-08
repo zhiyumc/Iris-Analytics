@@ -1,7 +1,7 @@
 <template>
-  <section class="app" :class="{ 'app--fullscreen': route.name === 'login' || route.name === 'settings' }">
+  <section class="app" :class="{ 'app--fullscreen': route.name === 'login' || isSettingsPage }" @touchstart.passive="onSwipeStart" @touchend.passive="onSwipeEnd" @touchcancel.passive="onSwipeCancel">
     <!-- Fixed Header — hidden in login, hidden on desktop for settings (has own nav) -->
-    <header v-if="route.name !== 'login'" :class="{ 'header--settings': route.name === 'settings' }">
+    <header v-if="route.name !== 'login'" :class="{ 'header--settings': isSettingsPage }">
       <div class="main">
         <div class="logo" @click="switchToOverview" :title="t('header.backToOverview')">
           <img class="header-logo" src="/image/moe.png" />
@@ -12,7 +12,7 @@
             <Sun v-if="!theme.isDark" class="w-5 h-5" />
             <Moon v-else class="w-5 h-5" />
           </button>
-          <button v-if="route.name !== 'settings'" class="icon-btn" @click="switchToSettings" :title="t('header.settings')">
+          <button v-if="!isSettingsPage" class="icon-btn" @click="switchToSettings" :title="t('header.settings')">
             <Settings class="w-5 h-5" />
           </button>
         </div>
@@ -23,7 +23,7 @@
     </header>
 
     <!-- App Layout (Sidebar + Main) — hidden in settings and login -->
-    <template v-if="route.name !== 'settings' && route.name !== 'login'">
+    <template v-if="!isSettingsPage && route.name !== 'login'">
       <Sidebar :collapsed="sidebarCollapsed" :siteList="siteList" :activeSite="activeSite" :activeView="activeView" :mobileOpen="mobileMenuOpen" @toggle-collapse="sidebarCollapsed = !sidebarCollapsed" @select-overview="switchToOverview" @select-site="switchToDetail" @close-mobile="mobileMenuOpen = false" />
 
       <main :class="['app-main', { 'sidebar-closed': sidebarCollapsed }]">
@@ -52,7 +52,9 @@ import vh from "vh-plugin";
 import { useThemeStore } from "@/stores/theme";
 import { useSettingsStore } from "@/stores/settings";
 import { useI18n } from "vue-i18n";
+import { useMediaQuery } from "@vueuse/core";
 import Sidebar from "@/components/Sidebar.vue";
+import { TIME_RANGE_VALUES } from "@/constants/timeRanges";
 
 const theme = useThemeStore();
 const { t } = useI18n();
@@ -62,19 +64,75 @@ const route = useRoute();
 const { toast } = useToast();
 
 // ── View State (route-derived) ──
-const activeView = computed(() => route.name as "overview" | "detail" | "settings");
+const isSettingsPage = computed(() => route.matched.some((record) => record.meta.settings === true));
+const activeView = computed<"overview" | "detail" | "settings">(() => {
+  if (route.name === "overview") return "overview";
+  if (isSettingsPage.value) return "settings";
+  return "detail";
+});
 const activeSite = computed(() => (route.params.id as string) || "");
 const sidebarCollapsed = ref(true);
 const mobileMenuOpen = ref(false);
+
+// ── Mobile: swipe right on a blank area to open the sidebar ──
+const isMobile = useMediaQuery("(max-width: 768px)");
+const SWIPE_THRESHOLD = 60;
+const SWIPE_MAX_DURATION = 1000;
+const NON_BLANK_SELECTOR = "button, a, input, textarea, select, label, canvas, svg, [contenteditable='true'], [role='button'], [role='link'], .nav-item, .drawer-overlay";
+
+let swipeStartX = 0;
+let swipeStartY = 0;
+let swipeStartAt = 0;
+let swipeTracking = false;
+
+const isBlankTouch = (target: EventTarget | null): boolean => {
+  const el = target as Element | null;
+  if (!el || typeof el.closest !== "function") return false;
+  return !el.closest(NON_BLANK_SELECTOR);
+};
+
+const onSwipeStart = (event: TouchEvent) => {
+  swipeTracking = false;
+  if (!isMobile.value || mobileMenuOpen.value || route.name === "login") return;
+  if (event.touches.length !== 1) return;
+  if (!isBlankTouch(event.target)) return;
+
+  const touch = event.touches[0];
+  swipeStartX = touch.clientX;
+  swipeStartY = touch.clientY;
+  swipeStartAt = Date.now();
+  swipeTracking = true;
+};
+
+const onSwipeEnd = (event: TouchEvent) => {
+  if (!swipeTracking) return;
+  swipeTracking = false;
+
+  const touch = event.changedTouches[0];
+  if (!touch) return;
+  if (Date.now() - swipeStartAt > SWIPE_MAX_DURATION) return;
+
+  const deltaX = touch.clientX - swipeStartX;
+  const deltaY = touch.clientY - swipeStartY;
+  // 右滑：水平位移向右，且明显大于垂直位移
+  if (deltaX >= SWIPE_THRESHOLD && Math.abs(deltaX) > Math.abs(deltaY) * 1.2) {
+    mobileMenuOpen.value = true;
+  }
+};
+
+const onSwipeCancel = () => {
+  swipeTracking = false;
+};
+
 const settings = useSettingsStore();
-const validTimes = ["today", "1d", "week", "month", "7d", "30d", "60d", "90d"];
-const timeValue = ref(validTimes.includes(settings.defaultTime) ? settings.defaultTime : "today");
+const isValidTime = (value: string) => (TIME_RANGE_VALUES as readonly string[]).includes(value);
+const timeValue = ref(isValidTime(settings.defaultTime) ? settings.defaultTime : "today");
 
 // ── Sync settings.defaultTime → timeValue when default changes
 watch(
   () => settings.defaultTime,
   (newVal) => {
-    timeValue.value = validTimes.includes(newVal) ? newVal : "today";
+    timeValue.value = isValidTime(newVal) ? newVal : "today";
   }
 );
 
@@ -148,42 +206,33 @@ const fetchOverviewData = async () => {
   vh.showLoading();
 
   try {
-    const results = await Promise.all(
-      sites.map(async (site) => {
-        try {
-          const [visitRes, echartsRes] = await Promise.all([
-            fetch("/api", {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ type: "visit", siteID: site.id, time: timeValue.value })
-            }),
-            fetch("/api", {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ type: "echarts", siteID: site.id, time: timeValue.value })
-            })
-          ]);
-
-          const visitData = await visitRes.json();
-          const echartsData = await echartsRes.json();
-
-          return {
-            siteId: site.id,
-            visit: visitData.success ? visitData.data : {},
-            echarts: echartsData.success ? echartsData.data.views : []
-          };
-        } catch (err) {
-          console.error(`Failed to fetch data for ${site.id}:`, err);
-          return { siteId: site.id, visit: {}, echarts: [] };
-        }
-      })
-    );
+    // 单次请求聚合所有站点，避免每个站点单独发起 visit + echarts 请求
+    const res = await fetch("/api", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ type: "overview", time: timeValue.value })
+    });
+    const data = await res.json();
+    if (data.code && data.code === 401) {
+      router.push("/login");
+      return;
+    }
+    if (!data.success) {
+      toast({ description: data.message, variant: "destructive" });
+      return;
+    }
 
     const dataMap: Record<string, { visit: SiteVisitData; echarts: SiteEchartsItem[] }> = {};
-    results.forEach((r) => {
-      dataMap[r.siteId] = { visit: r.visit, echarts: r.echarts };
-    });
+    for (const site of sites) {
+      const entry = data.data?.[site.id];
+      dataMap[site.id] = {
+        visit: entry?.visit || { views: 0, visitor: 0, visit: 0 },
+        echarts: entry?.echarts?.views || []
+      };
+    }
     overviewData.value = dataMap;
+  } catch (error) {
+    console.error("Failed to fetch overview data:", error);
   } finally {
     overviewLoading.value = false;
     vh.hideLoading();
